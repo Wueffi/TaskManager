@@ -3,7 +3,14 @@ package wueffi.taskmanager.client.util;
 import org.lwjgl.opengl.ARBTimerQuery;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL15;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+
 import wueffi.taskmanager.client.RenderPhaseProfiler;
+import wueffi.taskmanager.client.mixin.FrontendGpuDeviceAccessor;
+
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -18,7 +25,37 @@ public class GpuTimer {
         long read(int id);
         void delete(int id);
     }
-    private static Backend backend = new Backend() {
+
+    private static final class VulkanBackend implements Backend {
+        private static final int POOL_SIZE = MAX_INTERVALS * 2 + 64;
+        private final Deque<Integer> free = new ArrayDeque<>();
+        private GpuQueryPool pool;
+        private int next = 1;
+
+        public boolean supported() { return RenderSystem.tryGetDevice() != null; }
+        public int create() {
+            if (pool == null)
+                pool = RenderSystem.getDevice().createTimestampQueryPool(POOL_SIZE);
+            Integer id = free.pollFirst();
+            if (id != null)
+                return id;
+            if (next > POOL_SIZE)
+                throw new IllegalStateException("timestamp pool too small");
+            return next++;
+        }
+        public void stamp(int id) {
+            RenderSystem.getDevice().createCommandEncoder().writeTimestamp(pool, id - 1);
+        }
+        public boolean available(int id) { return pool.getValue(id - 1).isPresent(); }
+        public long read(int id) {
+            long ticks = pool.getValue(id - 1).orElseThrow();
+            double period = RenderSystem.getDevice().getDeviceInfo().timestampPeriod();
+            return (long) (ticks * period);
+        }
+        public void delete(int id) { free.addLast(id); }
+    }
+
+    private static Backend GL_BACKEND = new Backend() {
         public boolean supported() { return GL.getCapabilities().GL_ARB_timer_query || GL.getCapabilities().OpenGL33; }
         public int create() { return GL15.glGenQueries(); }
         public void stamp(int id) { ARBTimerQuery.glQueryCounter(id, ARBTimerQuery.GL_TIMESTAMP); }
@@ -29,6 +66,29 @@ public class GpuTimer {
             GL15.glDeleteQueries(id);
         }
     };
+    private static Backend VK_BACKEND = new VulkanBackend();
+
+    private static Backend selected;
+    private static Backend current() {
+        if (selected == null) {
+            var device = RenderSystem.tryGetDevice();
+            if (device == null)
+                return GL_BACKEND;
+            selected = device instanceof FrontendGpuDeviceAccessor a
+                    && a.taskmanager$getBackend() instanceof VulkanDevice ? VK_BACKEND : GL_BACKEND;
+        }
+        return selected;
+    }
+
+    private static Backend backend = new Backend() {
+        public boolean supported() { return current().supported(); }
+        public int create() { return current().create(); }
+        public void stamp(int id) { current().stamp(id); }
+        public boolean available(int id) { return current().available(id); }
+        public long read(int id) { return current().read(id); }
+        public void delete(int id) { current().delete(id); }
+    };
+
     private static final Deque<Integer> freeQueries = new ArrayDeque<>();
     private static final Set<Integer> allocated = new HashSet<>();
     private static final Deque<ActiveQuery> pending = new ArrayDeque<>();

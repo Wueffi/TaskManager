@@ -3,6 +3,11 @@ package wueffi.taskmanager.client;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.opengl.GL11;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+
+import wueffi.taskmanager.client.mixin.FrontendGpuDeviceAccessor;
 import wueffi.taskmanager.client.util.GpuTimer;
 import java.lang.reflect.Method;
 import java.util.*;
@@ -212,7 +217,13 @@ public final class ShaderPassProfiler {
         m.put("minecraft", version("minecraft")); m.put("iris", version("iris"));
         m.put("captured_at", java.time.Instant.now().toString());
         m.put("render_resolution", resolution); m.put("render_distance", distance);
-        m.put("gpu", Objects.toString(GL11.glGetString(GL11.GL_RENDERER), "unknown"));
+        if (RenderSystem.tryGetDevice() instanceof FrontendGpuDeviceAccessor acc &&
+                acc.taskmanager$getBackend() instanceof VulkanDevice vkDevice) {
+                    m.put("gpu", Objects.toString(vkDevice.getDeviceInfo().name(), "unknown"));
+        }
+        else {
+            m.put("gpu", Objects.toString(GL11.glGetString(GL11.GL_RENDERER), "unknown"));
+        }
         m.put("average_policy", "sum invocations within fully completed executing frames; excludes nonexecution and incomplete frames");
         m.put("pass_coverage", PASS_COVERAGE);
         m.put("retention_window", "rolling last " + MAX_FRAMES + " frames (max " + MAX_SAMPLES + " samples), not the full session");
