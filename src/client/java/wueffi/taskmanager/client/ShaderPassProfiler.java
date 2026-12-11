@@ -135,7 +135,7 @@ public final class ShaderPassProfiler {
         if (enabled) { knownPasses.clear(); displaySession = GpuTimer.sessionId(); }
         hooks.clear(); rowsUpdatedAt = 0;
     }
-    public static synchronized void shutdown() { GpuTimer.reset(); }
+    public static synchronized void shutdown() { GpuTimer.dispose(); }
     private static void prune() {
         boolean removed = false;
         while (frames.size() > MAX_FRAMES || retainedSamples > MAX_SAMPLES) {

@@ -28,6 +28,7 @@
     "ArrayBackedEventMixin",
     "ClientConnectionMixin",
     "FrontendGpuDeviceAccessor",
+    "VulkanCommandEncoderAccessor",
     "VulkanExtensionsMixin"
   ],
   "injectors": {

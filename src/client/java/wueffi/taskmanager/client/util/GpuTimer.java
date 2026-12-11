@@ -3,13 +3,17 @@ package wueffi.taskmanager.client.util;
 import org.lwjgl.opengl.ARBTimerQuery;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL15;
+import org.lwjgl.vulkan.VK12;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 
 import wueffi.taskmanager.client.RenderPhaseProfiler;
 import wueffi.taskmanager.client.mixin.FrontendGpuDeviceAccessor;
+import wueffi.taskmanager.client.mixin.VulkanCommandEncoderAccessor;
 
 import java.util.*;
 import java.util.function.Consumer;
@@ -25,41 +29,89 @@ public class GpuTimer {
         long read(int id);
         void delete(int id);
         default boolean recyclesIds() { return true; }
+        default void dispose() {}
     }
 
     private static final class VulkanBackend implements Backend {
-        private static final int RING = 4;
-        private static final int POOL_SIZE = MAX_INTERVALS * 2 + 64;
-        private final GpuQueryPool[] pools = new GpuQueryPool[RING];
-        private final long[] poolFrame = new long[RING];
-        private final int[] used = new int[RING], live = new int[RING];
-        { Arrays.fill(poolFrame, Long.MIN_VALUE); }
+        private static final int POOL_SIZE = 256;
+        private static final int MAX_POOLS = 128;
+        private static final class Pool {
+            final GpuQueryPool pool;
+            GpuFence fence;
+            long submit;
+            int used, live;
+            Pool(GpuQueryPool pool) { this.pool = pool; }
+        }
+        private record Slot(Pool pool, int index) {}
+        private final List<Pool> pools = new ArrayList<>();
+        private final Map<Integer, Slot> slots = new HashMap<>();
+        private Pool current;
+        private int nextId = 1;
 
         public boolean supported() { return RenderSystem.tryGetDevice() != null; }
         public int create() {
-            int slot = (int) Math.floorMod(frame, (long) RING);
-            if (poolFrame[slot] != frame) {
-                if (live[slot] > 0) throw new IllegalStateException("timestamp pool still in use");
-                if (pools[slot] == null) pools[slot] = RenderSystem.getDevice().createTimestampQueryPool(POOL_SIZE);
-                poolFrame[slot] = frame; used[slot] = 0;
+            int id = nextId++;
+            if (nextId <= 0) nextId = 1;
+            return id;
+        }
+        private static VulkanCommandEncoder encoder() {
+            var device = (FrontendGpuDeviceAccessor) RenderSystem.getDevice();
+            return ((VulkanDevice) device.taskmanager$getBackend()).createCommandEncoder();
+        }
+        private Pool poolFor(VulkanCommandEncoder encoder) {
+            long submit = ((VulkanCommandEncoderAccessor) encoder).taskmanager$getCurrentSubmitIndex();
+            if (current != null && current.submit == submit && current.used < POOL_SIZE) return current;
+            Pool next = null;
+            for (Pool p : pools) {
+                if (p != current && p.live == 0 && (p.fence == null || p.fence.awaitCompletion(0L))) { next = p; break; }
             }
-            if (used[slot] >= POOL_SIZE) throw new IllegalStateException("timestamp pool too small");
-            live[slot]++;
-            return slot * POOL_SIZE + used[slot]++ + 1;
+            if (next == null) {
+                if (pools.size() >= MAX_POOLS) throw new IllegalStateException("all timestamp pools in flight");
+                next = new Pool(RenderSystem.getDevice().createTimestampQueryPool(POOL_SIZE));
+                pools.add(next);
+            }
+            if (next.fence != null) next.fence.close();
+            next.fence = encoder.createFence();
+            next.submit = submit; next.used = 0;
+            return current = next;
         }
-        private GpuQueryPool pool(int id) { return pools[(id - 1) / POOL_SIZE]; }
-        private int index(int id) { return (id - 1) % POOL_SIZE; }
         public void stamp(int id) {
-            RenderSystem.getDevice().createCommandEncoder().writeTimestamp(pool(id), index(id));
+            if (slots.containsKey(id)) throw new IllegalStateException("timestamp already written");
+            VulkanCommandEncoder encoder = encoder();
+            Pool p = poolFor(encoder);
+            int index = p.used;
+            RenderSystem.getDevice().createCommandEncoder().writeTimestamp(p.pool, index);
+            p.used++; p.live++;
+            slots.put(id, new Slot(p, index));
         }
-        public boolean available(int id) { return pool(id).getValue(index(id)).isPresent(); }
+        public boolean available(int id) {
+            Slot s = slots.get(id);
+            return s != null && s.pool.pool.getValue(s.index).isPresent();
+        }
         public long read(int id) {
-            long ticks = pool(id).getValue(index(id)).orElseThrow();
+            Slot s = slots.get(id);
+            if (s == null) throw new IllegalStateException("timestamp never written");
+            long ticks = s.pool.pool.getValue(s.index).orElseThrow();
             double period = RenderSystem.getDevice().getDeviceInfo().timestampPeriod();
             return (long) (ticks * period);
         }
-        public void delete(int id) { live[(id - 1) / POOL_SIZE]--; }
+        public void delete(int id) {
+            Slot s = slots.remove(id);
+
+            if (s != null) s.pool.live--;
+        }
         public boolean recyclesIds() { return false; }
+        public void dispose() {
+            for (Pool p : pools) {
+                if (p.fence != null) {
+                    p.fence.awaitCompletion(GpuFence.NO_TIMEOUT);
+                    p.fence.close();
+                    p.fence = null;
+                }
+                p.pool.close();
+            }
+            pools.clear(); slots.clear(); current = null;
+        }
     }
 
     private static Backend GL_BACKEND = new Backend() {
@@ -95,6 +147,10 @@ public class GpuTimer {
         public long read(int id) { return current().read(id); }
         public void delete(int id) { current().delete(id); }
         public boolean recyclesIds() { return current().recyclesIds(); }
+        public void dispose() {
+            if (selected != null) selected.dispose();
+            selected = null;
+        }
     };
 
     private static final Deque<Integer> freeQueries = new ArrayDeque<>();
@@ -252,6 +308,11 @@ public class GpuTimer {
         for (int id : allocated) backend.delete(id);
         allocated.clear(); freeQueries.clear(); outstanding = 0;
         session++;
+    }
+
+    public static void dispose() {
+        reset();
+        backend.dispose();
     }
     static Backend backendForTests(Backend value) { reset(); Backend previous = backend; backend = value; return previous; }
 }
