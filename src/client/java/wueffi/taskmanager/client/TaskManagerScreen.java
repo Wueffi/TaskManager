@@ -12,12 +12,10 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import org.lwjgl.opengl.GL11;
 import wueffi.taskmanager.client.AttributionModelBuilder.EffectiveCpuAttribution;
 import wueffi.taskmanager.client.AttributionModelBuilder.EffectiveGpuAttribution;
 import wueffi.taskmanager.client.AttributionModelBuilder.EffectiveMemoryAttribution;
 import wueffi.taskmanager.client.util.ConfigManager;
-import wueffi.taskmanager.client.util.ModIconCache;
 import wueffi.taskmanager.client.util.ModTimingSnapshot;
 
 import java.util.ArrayList;
@@ -29,7 +27,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.StringJoiner;
 
 public class TaskManagerScreen extends Screen {

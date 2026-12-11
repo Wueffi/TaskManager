@@ -26,7 +26,10 @@
     "EntityRenderManagerMixin",
     "ShaderProgramMixin",
     "ArrayBackedEventMixin",
-    "ClientConnectionMixin"
+    "ClientConnectionMixin",
+    "FrontendGpuDeviceAccessor",
+    "VulkanCommandEncoderAccessor",
+    "VulkanExtensionsMixin"
   ],
   "injectors": {
     "defaultRequire": 1
