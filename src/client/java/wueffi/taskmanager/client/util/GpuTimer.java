@@ -24,38 +24,42 @@ public class GpuTimer {
         boolean available(int id);
         long read(int id);
         void delete(int id);
-        default int recycleDelayFrames() { return 0; }
+        default boolean recyclesIds() { return true; }
     }
 
     private static final class VulkanBackend implements Backend {
-        private static final int RECYCLE_DELAY = 3;
-        private static final int POOL_SIZE = MAX_INTERVALS * 2 * (RECYCLE_DELAY + 1) + 64;
-        private final Deque<long[]> free = new ArrayDeque<>();
-        private GpuQueryPool pool;
-        private int next = 1;
+        private static final int RING = 4;
+        private static final int POOL_SIZE = MAX_INTERVALS * 2 + 64;
+        private final GpuQueryPool[] pools = new GpuQueryPool[RING];
+        private final long[] poolFrame = new long[RING];
+        private final int[] used = new int[RING], live = new int[RING];
+        { Arrays.fill(poolFrame, Long.MIN_VALUE); }
 
         public boolean supported() { return RenderSystem.tryGetDevice() != null; }
         public int create() {
-            if (pool == null)
-                pool = RenderSystem.getDevice().createTimestampQueryPool(POOL_SIZE);
-            long[] head = free.peekFirst();
-            if (head != null && frame - head[1] >= RECYCLE_DELAY)
-                return (int) free.pollFirst()[0];
-            if (next > POOL_SIZE)
-                throw new IllegalStateException("timestamp pool too small");
-            return next++;
+            int slot = (int) Math.floorMod(frame, (long) RING);
+            if (poolFrame[slot] != frame) {
+                if (live[slot] > 0) throw new IllegalStateException("timestamp pool still in use");
+                if (pools[slot] == null) pools[slot] = RenderSystem.getDevice().createTimestampQueryPool(POOL_SIZE);
+                poolFrame[slot] = frame; used[slot] = 0;
+            }
+            if (used[slot] >= POOL_SIZE) throw new IllegalStateException("timestamp pool too small");
+            live[slot]++;
+            return slot * POOL_SIZE + used[slot]++ + 1;
         }
+        private GpuQueryPool pool(int id) { return pools[(id - 1) / POOL_SIZE]; }
+        private int index(int id) { return (id - 1) % POOL_SIZE; }
         public void stamp(int id) {
-            RenderSystem.getDevice().createCommandEncoder().writeTimestamp(pool, id - 1);
+            RenderSystem.getDevice().createCommandEncoder().writeTimestamp(pool(id), index(id));
         }
-        public boolean available(int id) { return pool.getValue(id - 1).isPresent(); }
+        public boolean available(int id) { return pool(id).getValue(index(id)).isPresent(); }
         public long read(int id) {
-            long ticks = pool.getValue(id - 1).orElseThrow();
+            long ticks = pool(id).getValue(index(id)).orElseThrow();
             double period = RenderSystem.getDevice().getDeviceInfo().timestampPeriod();
             return (long) (ticks * period);
         }
-        public void delete(int id) { free.addLast(new long[] {id, frame}); }
-        public int recycleDelayFrames() { return RECYCLE_DELAY; }
+        public void delete(int id) { live[(id - 1) / POOL_SIZE]--; }
+        public boolean recyclesIds() { return false; }
     }
 
     private static Backend GL_BACKEND = new Backend() {
@@ -90,11 +94,10 @@ public class GpuTimer {
         public boolean available(int id) { return current().available(id); }
         public long read(int id) { return current().read(id); }
         public void delete(int id) { current().delete(id); }
-        public int recycleDelayFrames() { return current().recycleDelayFrames(); }
+        public boolean recyclesIds() { return current().recyclesIds(); }
     };
 
-    /** {id, frame released}; ids become reusable once the backend's recycle delay has passed. */
-    private static final Deque<long[]> freeQueries = new ArrayDeque<>();
+    private static final Deque<Integer> freeQueries = new ArrayDeque<>();
     private static final Set<Integer> allocated = new HashSet<>();
     private static final Deque<ActiveQuery> pending = new ArrayDeque<>();
     private static final Deque<ActiveQuery> activeStack = new ArrayDeque<>();
@@ -230,11 +233,15 @@ public class GpuTimer {
     }
     public static long readQuery64(int id) { return backend.available(id) ? backend.read(id) : -1; }
     private static int acquireQuery() {
-        long[] head = freeQueries.peekFirst();
-        if (head != null && frame - head[1] >= backend.recycleDelayFrames()) return (int) freeQueries.pollFirst()[0];
+        Integer id = freeQueries.pollFirst();
+        if (id != null) return id;
         int created = backend.create(); allocated.add(created); return created;
     }
-    private static void releaseQuery(int id) { if (id != 0) freeQueries.addLast(new long[] {id, frame}); }
+    private static void releaseQuery(int id) {
+        if (id == 0) return;
+        if (backend.recyclesIds()) { freeQueries.addLast(id); return; }
+        allocated.remove(id); backend.delete(id);
+    }
     static long exclusiveNanos(ActiveQuery q) {
         return Math.max(0L, q.inclusiveNanos - q.children.stream().mapToLong(c -> Math.max(0, c.inclusiveNanos)).sum());
     }
