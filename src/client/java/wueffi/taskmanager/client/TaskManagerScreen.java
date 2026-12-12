@@ -15,6 +15,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import wueffi.taskmanager.client.AttributionModelBuilder.EffectiveCpuAttribution;
 import wueffi.taskmanager.client.AttributionModelBuilder.EffectiveGpuAttribution;
 import wueffi.taskmanager.client.AttributionModelBuilder.EffectiveMemoryAttribution;
+import wueffi.taskmanager.client.mixin.FrontendGpuDeviceAccessor;
 import wueffi.taskmanager.client.util.ConfigManager;
 import wueffi.taskmanager.client.util.ModTimingSnapshot;
 
@@ -28,6 +29,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 
 public class TaskManagerScreen extends Screen {
 
@@ -274,6 +278,8 @@ public class TaskManagerScreen extends Screen {
         this.gpuShowSharedRows = ConfigManager.isGpuShowSharedRows();
         this.memoryEffectiveView = ConfigManager.isMemoryEffectiveView();
         this.memoryShowSharedRows = ConfigManager.isMemoryShowSharedRows();
+        this.renderPassView = RenderSystem.getDevice() instanceof FrontendGpuDeviceAccessor a
+                        && a.taskmanager$getBackend() instanceof VulkanDevice ? false : true;
         FlamegraphProfiler.getInstance().reset();
         FlamegraphProfiler.getInstance().start();
         ProfilerManager.getInstance().onScreenOpened();
