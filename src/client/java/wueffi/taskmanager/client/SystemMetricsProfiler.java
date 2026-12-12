@@ -1,7 +1,12 @@
 package wueffi.taskmanager.client;
 
+import static wueffi.taskmanager.client.taskmanagerClient.LOGGER;
+
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.StagingBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.sun.management.OperatingSystemMXBean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MappableRingBuffer;
@@ -9,6 +14,14 @@ import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import org.lwjgl.opengl.ATIMeminfo;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.EXTMemoryBudget;
+import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkExtensionProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryBudgetPropertiesEXT;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties2;
+
+import wueffi.taskmanager.client.mixin.FrontendGpuDeviceAccessor;
 import wueffi.taskmanager.client.util.ConfigManager;
 
 import java.lang.management.ManagementFactory;
@@ -306,6 +319,7 @@ public class SystemMetricsProfiler {
     private double distanceTravelledBlocks;
     private final Deque<Long> chunkEntryTimes = new ArrayDeque<>();
     private String cachedGpuVendor = "";
+    private boolean loggedMissingMemoryBudget;
     private String cachedGpuRenderer = "";
 
     public void setCollectionActive(boolean active) {
@@ -355,8 +369,56 @@ public class SystemMetricsProfiler {
                 vramFreeBytes = availableTextureKb * 1024L;
                 // GL_ATI_meminfo exposes free-memory estimates, but no reliable total-VRAM value.
             }
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
+
+        try {
+            GpuDevice device = RenderSystem.tryGetDevice();
+            if (
+                device instanceof FrontendGpuDeviceAccessor acc &&
+                acc.taskmanager$getBackend() instanceof VulkanDevice vkDevice
+            ) {
+                var vkPhysicalDevice = vkDevice.vkDevice().getPhysicalDevice();
+
+                // It running in vulkan!
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    if (!vkDevice.getDeviceInfo().underlyingExtensions().contains(EXTMemoryBudget.VK_EXT_MEMORY_BUDGET_EXTENSION_NAME + " (D)")) {
+                        if (!loggedMissingMemoryBudget) {
+                            loggedMissingMemoryBudget = true;
+                            LOGGER.warn("VK_EXT_memory_budget not enabled! Vulkan VRAM usage unavailable!");
+                        }
+                        throw new IllegalStateException("VK_EXT_memory_budget not enabled");
+                    }
+
+                    // Actual memory stuff
+
+                    var budgetProperties = VkPhysicalDeviceMemoryBudgetPropertiesEXT.calloc(stack).sType(
+                        EXTMemoryBudget.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+                    );
+                    var memoryProperties2 = VkPhysicalDeviceMemoryProperties2.calloc(stack)
+                        .sType(VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2)
+                        .pNext(budgetProperties.address());
+
+                    VK12.vkGetPhysicalDeviceMemoryProperties2(vkPhysicalDevice, memoryProperties2);
+                    var props = memoryProperties2.memoryProperties();
+                    var largestHeap = 0l;
+                    for (int i = 0; i < props.memoryHeapCount(); i++) {
+                        var heap = props.memoryHeaps(i);
+                        var flags = props.memoryHeaps(i).flags();
+
+                        if ((flags & VK12.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                            if (heap.size() < largestHeap) {
+                                // Some small random heap that isnt the main vram one
+                                continue;
+                            }
+                            vramUsedBytes = budgetProperties.heapUsage(i);
+                            vramTotalBytes = budgetProperties.heapBudget(i);
+                            vramFreeBytes = vramTotalBytes - vramUsedBytes;
+                            largestHeap = heap.size();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {} // Probably just running in opengl
 
         long committedVirtualMemoryBytes = lookupCommittedVirtualMemoryBytes();
         long vramPagingBytes = vramTotalBytes > 0 && vramUsedBytes > vramTotalBytes ? vramUsedBytes - vramTotalBytes : 0L;
@@ -551,7 +613,8 @@ public class SystemMetricsProfiler {
         if (!cachedGpuVendor.isBlank()) {
             return cachedGpuVendor;
         }
-        cachedGpuVendor = stringOrEmpty(GL11.glGetString(GL11.GL_VENDOR));
+
+        cachedGpuVendor = stringOrEmpty(RenderSystem.getDevice().getDeviceInfo().vendorName());
         return cachedGpuVendor;
     }
 
@@ -559,7 +622,7 @@ public class SystemMetricsProfiler {
         if (!cachedGpuRenderer.isBlank()) {
             return cachedGpuRenderer;
         }
-        cachedGpuRenderer = stringOrEmpty(GL11.glGetString(GL11.GL_RENDERER));
+        cachedGpuRenderer = stringOrEmpty(RenderSystem.getDevice().getDeviceInfo().name());
         return cachedGpuRenderer;
     }
 
@@ -1463,15 +1526,3 @@ public class SystemMetricsProfiler {
         return value == null ? "" : value;
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
